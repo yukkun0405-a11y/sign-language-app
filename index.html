@@ -3,7 +3,8 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-<title>手話翻訳 — 動作認識ML版</title>
+<title>手話をことばに</title>
+<meta name="app-version" content="1.0.1">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -42,6 +43,8 @@
   h1{font-family:'IBM Plex Mono',monospace;font-size:22px;font-weight:600;letter-spacing:-.03em;margin:6px 0;
     background:linear-gradient(135deg,#2563eb,#f97316);-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text;}
   .subtitle{font-size:11px;color:var(--text2);letter-spacing:.08em;text-transform:uppercase;}
+  .app-version{display:inline-flex;align-items:center;margin-top:8px;padding:3px 9px;border-radius:999px;
+    border:1px solid #dbe7ff;background:#eef4ff;color:#49688f;font:600 10px/1.4 'IBM Plex Mono',monospace;letter-spacing:.04em;}
 
   /* Tabs */
   .tabs{display:flex;gap:6px;margin-bottom:14px;}
@@ -64,6 +67,8 @@
   .camera-card{background:var(--surface);border:1px solid var(--border-light);border-radius:20px;
     overflow:hidden;margin-bottom:14px;box-shadow:0 8px 32px rgba(0,0,0,.4);}
   .viewport{position:relative;aspect-ratio:3/4;background:#1e293b;overflow:hidden;}
+  /* The front-camera preview is taller so the hand occupies more of the screen. */
+  .viewport.front-camera-view{aspect-ratio:2/3;}
   video{width:100%;height:100%;object-fit:cover;display:none;}
   video.active{display:block;}
   canvas#handCanvas{position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none;display:none;}
@@ -234,6 +239,7 @@
     <div class="logo-badge"><span class="pulse-dot"></span> 手話をことばに</div>
     <h1>手話をことばに</h1>
     <div class="subtitle">手話を文字に変換します</div>
+    <div class="app-version" id="appVersion">Ver. 1.0.1</div>
   </header>
 
   <!-- Tabs -->
@@ -1194,12 +1200,16 @@ async function applyPreviewMirror(){
   const mirror = facing === 'user';
   video.classList.toggle('front-mirror', mirror);
   canvas.classList.toggle('front-mirror', mirror);
+  const viewport=video.closest('.viewport');
+  if(viewport) viewport.classList.toggle('front-camera-view',mirror);
 }
 
 function applyTrainPreviewMirror(){
   const mirror = trainFacing === 'user';
   trainVideo.classList.toggle('front-mirror', mirror);
   trainCanvas.classList.toggle('front-mirror', mirror);
+  const viewport=document.getElementById('trainViewport');
+  if(viewport) viewport.style.aspectRatio=mirror ? '2 / 3' : '3 / 4';
 }
 
 async function switchFacing(f){
