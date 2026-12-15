@@ -73,8 +73,26 @@
   @supports not (height: 1svh){.viewport.front-camera-view{min-height:min(60vh,600px);}}
   video{width:100%;height:100%;object-fit:cover;display:none;}
   video.active{display:block;}
+  /* Pin video boxes to the viewport. iOS Safari may otherwise reuse the
+     stream's portrait intrinsic ratio after a stop -> start cycle. */
+  .viewport > #video,
+  #trainViewport > #trainVideo{
+    position:absolute !important; inset:0 !important;
+    width:100% !important; height:100% !important;
+    min-width:0 !important; min-height:0 !important;
+    max-width:none !important; max-height:none !important;
+    object-fit:cover !important; object-position:center center !important;
+  }
   canvas#handCanvas{position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none;display:none;}
   canvas#handCanvas.active{display:block;}
+  #trainViewport{position:relative !important;display:block;width:100%;overflow:hidden;}
+  #trainViewport > #trainCanvas{
+    position:absolute !important; inset:0 !important;
+    width:100% !important; height:100% !important;
+    min-width:0 !important; min-height:0 !important;
+    max-width:none !important; max-height:none !important;
+    pointer-events:none;
+  }
   /* Front camera is shown like a normal selfie preview. Mirror only the
      preview/landmark overlay; MediaPipe still receives the original frame. */
   #video.front-mirror, #handCanvas.front-mirror,
@@ -241,7 +259,7 @@
     <div class="logo-badge"><span class="pulse-dot"></span> 手話をことばに</div>
     <h1>手話をことばに</h1>
     <div class="subtitle">手話を文字に変換します</div>
-    <div class="app-version" id="appVersion">Ver. 1.0.2</div>
+    <div class="app-version" id="appVersion">Ver. 1.0.3</div>
   </header>
 
   <!-- Tabs -->
@@ -1101,6 +1119,28 @@ function showTopPreds(top3){
     </div>`).join('');
 }
 
+// iOS Safari can keep a previous video element's intrinsic dimensions after
+// its MediaStream is stopped. Anchor the preview and overlay to the fixed box.
+function lockCameraPreviewToViewport(videoEl, canvasEl, viewport){
+  if(!videoEl || !canvasEl || !viewport) return;
+  viewport.style.position='relative';
+  viewport.style.display='block';
+  viewport.style.overflow='hidden';
+  for(const el of [videoEl,canvasEl]){
+    el.style.position='absolute';
+    el.style.top='0'; el.style.right='0'; el.style.bottom='0'; el.style.left='0';
+    el.style.width='100%'; el.style.height='100%';
+    el.style.minWidth='0'; el.style.minHeight='0';
+    el.style.maxWidth='none'; el.style.maxHeight='none';
+  }
+  videoEl.style.objectFit='cover';
+  videoEl.style.objectPosition='center center';
+  // Force Safari to calculate the containing box before painting the video.
+  void viewport.offsetWidth;
+  void viewport.offsetHeight;
+  void videoEl.offsetWidth;
+}
+
 // ===== TRAIN CAMERA =====
 async function startTrainCamera(){
   if(cameraOn) stopCamera();
@@ -1121,7 +1161,9 @@ async function startTrainCamera(){
     trainCanvas.style.display='block';
     applyTrainPreviewMirror();
     const trainPreview=document.getElementById('trainViewport');
-    if(trainPreview) void trainPreview.offsetHeight;
+    lockCameraPreviewToViewport(trainVideo,trainCanvas,trainPreview);
+    // Run once more on the next paint; Safari can update video dimensions late.
+    requestAnimationFrame(()=>lockCameraPreviewToViewport(trainVideo,trainCanvas,trainPreview));
     document.getElementById('trainOverlay').style.display='none';
     document.getElementById('trainLiveBadge').style.display='block';
     trainCameraOn=true;
@@ -1138,6 +1180,7 @@ function stopTrainCamera(){
   trainCameraOn=false;
   if(isRecording) stopRecording();
   if(trainRafId){cancelAnimationFrame(trainRafId);trainRafId=null;}
+  trainVideo.pause();
   if(trainStream){trainStream.getTracks().forEach(t=>t.stop());trainStream=null;}
   trainVideo.srcObject=null; trainVideo.style.display='none';
   trainCanvas.style.display='none';
@@ -1225,7 +1268,8 @@ async function startCamera(){
     applyPreviewMirror();
     // Force a fresh layout pass after the video becomes visible.
     const preview=video.closest('.viewport');
-    if(preview) void preview.offsetHeight;
+    lockCameraPreviewToViewport(video,canvas,preview);
+    requestAnimationFrame(()=>lockCameraPreviewToViewport(video,canvas,preview));
     document.getElementById('camOverlay').classList.add('hidden');
     document.getElementById('liveBadge').classList.add('visible');
     cameraOn=true; lastRecogMs=Date.now()+1000;
@@ -1244,6 +1288,7 @@ function stopCamera(){
   const mp=document.getElementById('motionProgress'); if(mp) mp.style.width='0%';
   const ms=document.getElementById('motionStatus'); if(ms) ms.textContent='カメラを起動すると動きを読み取ります';
   if(rafId){cancelAnimationFrame(rafId);rafId=null;}
+  video.pause();
   if(activeStream){activeStream.getTracks().forEach(t=>t.stop());activeStream=null;}
   video.srcObject=null; video.classList.remove('active'); canvas.classList.remove('active');
   ctx.clearRect(0,0,canvas.width,canvas.height);
@@ -1269,8 +1314,7 @@ function applyPreviewMirror(){
     viewport.style.height='auto';
     viewport.style.minHeight=mirror ? 'min(60svh, 600px)' : '';
   }
-  video.style.width='100%'; video.style.height='100%';
-  canvas.style.width='100%'; canvas.style.height='100%';
+  lockCameraPreviewToViewport(video,canvas,viewport);
 }
 
 function applyTrainPreviewMirror(){
@@ -1283,8 +1327,7 @@ function applyTrainPreviewMirror(){
     viewport.style.height='auto';
     viewport.style.minHeight=mirror ? 'min(60svh, 600px)' : '';
   }
-  trainVideo.style.width='100%'; trainVideo.style.height='100%';
-  trainCanvas.style.width='100%'; trainCanvas.style.height='100%';
+  lockCameraPreviewToViewport(trainVideo,trainCanvas,viewport);
 }
 
 let recognitionCameraSwitching=false;
