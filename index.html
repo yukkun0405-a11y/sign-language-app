@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>手話をことばに</title>
-<meta name="app-version" content="1.0.1">
+<meta name="app-version" content="1.0.2">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -67,8 +67,10 @@
   .camera-card{background:var(--surface);border:1px solid var(--border-light);border-radius:20px;
     overflow:hidden;margin-bottom:14px;box-shadow:0 8px 32px rgba(0,0,0,.4);}
   .viewport{position:relative;aspect-ratio:3/4;background:#1e293b;overflow:hidden;}
-  /* The front-camera preview is taller so the hand occupies more of the screen. */
-  .viewport.front-camera-view{aspect-ratio:2/3;}
+  /* The front-camera preview is taller. The JS also reapplies this inline after
+     every camera restart because iOS Safari can retain the previous layout. */
+  .viewport.front-camera-view{aspect-ratio:2/3 !important;min-height:min(60svh,600px);}
+  @supports not (height: 1svh){.viewport.front-camera-view{min-height:min(60vh,600px);}}
   video{width:100%;height:100%;object-fit:cover;display:none;}
   video.active{display:block;}
   canvas#handCanvas{position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none;display:none;}
@@ -239,7 +241,7 @@
     <div class="logo-badge"><span class="pulse-dot"></span> 手話をことばに</div>
     <h1>手話をことばに</h1>
     <div class="subtitle">手話を文字に変換します</div>
-    <div class="app-version" id="appVersion">Ver. 1.0.1</div>
+    <div class="app-version" id="appVersion">Ver. 1.0.2</div>
   </header>
 
   <!-- Tabs -->
@@ -741,6 +743,28 @@ async function setupHands(){
 let currentLandmarks = [];
 let currentLandmarkAspect = 1;
 
+// Ignore incomplete/invalid landmark sets. A valid MediaPipe hand has 21
+// points with finite coordinates; this is also the gate for recording.
+function isValidHandLandmarks(hand){
+  if(!Array.isArray(hand) || hand.length<21) return false;
+  for(let i=0;i<21;i++){
+    const point=hand[i];
+    if(!point || !Number.isFinite(point.x) || !Number.isFinite(point.y) || !Number.isFinite(point.z)) return false;
+  }
+  return true;
+}
+
+// Old versions could save an all-empty sequence when no hand was visible.
+// The two presence flags are at offsets 69 and 142 in each 146-value frame.
+function hasVisibleHandInSample(sample){
+  if(!sample || sample.length!==SEQ_LEN*MOTION_FEATURE_DIM) return false;
+  for(let frame=0;frame<SEQ_LEN;frame++){
+    const offset=frame*MOTION_FEATURE_DIM;
+    if(Number(sample[offset+69])>0.5 || Number(sample[offset+SINGLE_HAND_FEATURE_DIM+69])>0.5) return true;
+  }
+  return false;
+}
+
 // Assign detections to stable screen-left/screen-right slots. MediaPipe's
 // handedness label assumes mirrored selfie input, so relying on it here can
 // invert labels between front and rear cameras.
@@ -749,7 +773,7 @@ function resetHandSlotTracker(source){
   if(t){ t.left=null; t.right=null; t.missing=0; }
 }
 function getTwoHands(results, source='recognition'){
-  const hands=(results.multiHandLandmarks||[]).slice(0,2);
+  const hands=(results?.multiHandLandmarks||[]).filter(isValidHandLandmarks).slice(0,2);
   const tracker=handSlotTrackers[source] || handSlotTrackers.recognition;
   const center=h=>h ? {x:h[0].x,y:h[0].y} : null;
   const dist=(a,b)=>!a||!b ? Infinity : Math.hypot(a.x-b.x,a.y-b.y);
@@ -811,6 +835,30 @@ function onHandResults(results){
 
   if(twoHands.left) drawHandOnCtx(twoHands.left,targetCtx,targetCanvas.width,targetCanvas.height,'left');
   if(twoHands.right) drawHandOnCtx(twoHands.right,targetCtx,targetCanvas.width,targetCanvas.height,'right');
+
+  // Training samples are accepted only on frames with a complete hand
+  // skeleton. Missing frames never advance the sample; a longer detection gap
+  // resets the partial sequence, while brief tracking flicker is tolerated.
+  if(isTrainFrame && !hasAny){
+    currentLandmarks=[];
+    if(trainCameraOn && isRecording){
+      const missingFrames=handSlotTrackers.training?.missing||0;
+      if(missingFrames>=8){
+        trainSequence=[];
+        prevWristForTraining={left:null,right:null};
+      }
+      const completed=(trainingData[selectedLabel]||[]).length;
+      const progress=document.getElementById('recordProgress');
+      if(progress) progress.style.width=missingFrames>=8
+        ? Math.min(100,completed/RECORD_TARGET*100)+'%'
+        : Math.min(100,Math.max(completed/RECORD_TARGET,trainSequence.length/SEQ_LEN)*100)+'%';
+      const counter=document.getElementById('sampleCounter');
+      if(counter) counter.textContent=missingFrames>=8
+        ? `手を検出できません · 完了 ${completed}/${RECORD_TARGET}`
+        : `手を検出中… · ${trainSequence.length}/${SEQ_LEN}フレーム`;
+    }
+    return;
+  }
 
   if(!isTrainFrame){
     mpRecognitionFrames++;
@@ -932,7 +980,7 @@ function updatePrevWrists(hands){
 
 function addRecognitionFrame(hands){
   if(!recognitionEnabled || recognitionSessionAccepted) return;
-  const handCount=(hands.left?1:0)+(hands.right?1:0);
+  const handCount=(hasLeft?1:0)+(hasRight?1:0);
   if(handCount===0) return;
   const feat=extractTwoHandFeatures(hands,prevWristForRecognition);
   prevWristForRecognition=updatePrevWrists(hands);
@@ -1069,9 +1117,11 @@ async function startTrainCamera(){
     const stream = await navigator.mediaDevices.getUserMedia(constraints2);
     trainStream=stream; trainVideo.srcObject=stream;
     await new Promise((res,rej)=>{ trainVideo.onloadedmetadata=()=>trainVideo.play().then(res).catch(rej); trainVideo.onerror=rej; });
-    applyTrainPreviewMirror();
     trainVideo.style.display='block';
     trainCanvas.style.display='block';
+    applyTrainPreviewMirror();
+    const trainPreview=document.getElementById('trainViewport');
+    if(trainPreview) void trainPreview.offsetHeight;
     document.getElementById('trainOverlay').style.display='none';
     document.getElementById('trainLiveBadge').style.display='block';
     trainCameraOn=true;
@@ -1104,12 +1154,21 @@ function stopTrainCamera(){
 function handleTrainViewportTap(){ if(!trainCameraOn) startTrainCamera(); }
 function toggleTrainCamera(){ trainCameraOn ? stopTrainCamera() : startTrainCamera(); }
 
+let trainingCameraSwitching=false;
 async function switchTrainFacing(f){
-  trainFacing=f;
-  document.getElementById('trainBtnBack').classList.toggle('active',f==='environment');
-  document.getElementById('trainBtnFront').classList.toggle('active',f==='user');
-  applyTrainPreviewMirror();
-  if(trainCameraOn){ stopTrainCamera(); await new Promise(r=>setTimeout(r,400)); startTrainCamera(); }
+  if(trainingCameraSwitching) return;
+  trainingCameraSwitching=true;
+  const wasOn=trainCameraOn;
+  try{
+    trainFacing=f;
+    document.getElementById('trainBtnBack').classList.toggle('active',f==='environment');
+    document.getElementById('trainBtnFront').classList.toggle('active',f==='user');
+    applyTrainPreviewMirror();
+    if(wasOn){ stopTrainCamera(); await new Promise(r=>setTimeout(r,400)); await startTrainCamera(); }
+    applyTrainPreviewMirror();
+  }finally{
+    trainingCameraSwitching=false;
+  }
 }
 
 let trainFrameIdx=0;
@@ -1162,8 +1221,11 @@ async function startCamera(){
     });
     activeStream=stream; video.srcObject=stream;
     await new Promise((res,rej)=>{ video.onloadedmetadata=()=>video.play().then(res).catch(rej); video.onerror=rej; });
-    applyPreviewMirror();
     video.classList.add('active'); canvas.classList.add('active');
+    applyPreviewMirror();
+    // Force a fresh layout pass after the video becomes visible.
+    const preview=video.closest('.viewport');
+    if(preview) void preview.offsetHeight;
     document.getElementById('camOverlay').classList.add('hidden');
     document.getElementById('liveBadge').classList.add('visible');
     cameraOn=true; lastRecogMs=Date.now()+1000;
@@ -1196,12 +1258,19 @@ function stopCamera(){
 
 function toggleCamera(){ cameraOn ? stopCamera() : startCamera(); }
 
-async function applyPreviewMirror(){
+function applyPreviewMirror(){
   const mirror = facing === 'user';
   video.classList.toggle('front-mirror', mirror);
   canvas.classList.toggle('front-mirror', mirror);
   const viewport=video.closest('.viewport');
-  if(viewport) viewport.classList.toggle('front-camera-view',mirror);
+  if(viewport){
+    viewport.classList.toggle('front-camera-view',mirror);
+    viewport.style.aspectRatio=mirror ? '2 / 3' : '3 / 4';
+    viewport.style.height='auto';
+    viewport.style.minHeight=mirror ? 'min(60svh, 600px)' : '';
+  }
+  video.style.width='100%'; video.style.height='100%';
+  canvas.style.width='100%'; canvas.style.height='100%';
 }
 
 function applyTrainPreviewMirror(){
@@ -1209,15 +1278,30 @@ function applyTrainPreviewMirror(){
   trainVideo.classList.toggle('front-mirror', mirror);
   trainCanvas.classList.toggle('front-mirror', mirror);
   const viewport=document.getElementById('trainViewport');
-  if(viewport) viewport.style.aspectRatio=mirror ? '2 / 3' : '3 / 4';
+  if(viewport){
+    viewport.style.aspectRatio=mirror ? '2 / 3' : '3 / 4';
+    viewport.style.height='auto';
+    viewport.style.minHeight=mirror ? 'min(60svh, 600px)' : '';
+  }
+  trainVideo.style.width='100%'; trainVideo.style.height='100%';
+  trainCanvas.style.width='100%'; trainCanvas.style.height='100%';
 }
 
+let recognitionCameraSwitching=false;
 async function switchFacing(f){
-  facing=f;
-  document.getElementById('btnBack').classList.toggle('active',f==='environment');
-  document.getElementById('btnFront').classList.toggle('active',f==='user');
-  applyPreviewMirror();
-  if(cameraOn){ stopCamera(); await new Promise(r=>setTimeout(r,400)); startCamera(); }
+  if(recognitionCameraSwitching) return;
+  recognitionCameraSwitching=true;
+  const wasOn=cameraOn;
+  try{
+    facing=f;
+    document.getElementById('btnBack').classList.toggle('active',f==='environment');
+    document.getElementById('btnFront').classList.toggle('active',f==='user');
+    applyPreviewMirror();
+    if(wasOn){ stopCamera(); await new Promise(r=>setTimeout(r,400)); await startCamera(); }
+    applyPreviewMirror();
+  }finally{
+    recognitionCameraSwitching=false;
+  }
 }
 
 let frameIdx=0;
@@ -1304,8 +1388,10 @@ async function restoreTrainingData(){
   });
   for(const row of rows){
     if(!row || typeof row.label!=='string' || !Array.isArray(row.samples)) continue;
-    trainingData[row.label]=row.samples.map(sample=>ArrayBuffer.isView(sample)?new Float32Array(sample):Float32Array.from(sample||[]))
-      .filter(sample=>sample.length===SEQ_LEN*MOTION_FEATURE_DIM);
+    const restored=row.samples.map(sample=>ArrayBuffer.isView(sample)?new Float32Array(sample):Float32Array.from(sample||[]));
+    trainingData[row.label]=restored.filter(sample=>hasVisibleHandInSample(sample));
+    // Remove only samples that contain no visible-hand flag in any frame.
+    if(trainingData[row.label].length!==restored.length) void persistTrainingLabel(row.label);
     if(trainingData[row.label].length && !userLabels.includes(row.label)) userLabels.push(row.label);
   }
   saveUserLabels();
@@ -1446,15 +1532,22 @@ function stopRecording(){
 }
 
 function captureFrame(hands){
-  if(!hands || !selectedLabel || !isRecording) return;
-  const feat=extractTwoHandFeatures(hands, prevWristForTraining);
-  prevWristForTraining=updatePrevWrists(hands);
+  if(!selectedLabel || !isRecording) return;
+  const hasLeft=isValidHandLandmarks(hands?.left);
+  const hasRight=isValidHandLandmarks(hands?.right);
+  if(!hasLeft && !hasRight){
+    trainSequence=[];
+    prevWristForTraining={left:null,right:null};
+    return;
+  }
+  const feat=extractTwoHandFeatures({left:hasLeft?hands.left:null,right:hasRight?hands.right:null}, prevWristForTraining);
+  prevWristForTraining=updatePrevWrists({left:hasLeft?hands.left:null,right:hasRight?hands.right:null});
   trainSequence.push(Array.from(feat));
 
   const framePct=Math.min(100,Math.round(trainSequence.length/SEQ_LEN*100));
   document.getElementById('recordProgress').style.width=framePct+'%';
   const sc=document.getElementById('sampleCounter');
-  const handCount=(hands.left?1:0)+(hands.right?1:0);
+  const handCount=(hasLeft?1:0)+(hasRight?1:0);
   if(sc) sc.textContent=`動作 ${recordCount+1}/${RECORD_TARGET} · ${framePct}% · ${handCount}手`;
 
   if(trainSequence.length>=SEQ_LEN){
@@ -1712,7 +1805,7 @@ async function uploadData(){
     return;
   }
 
-  const labels = Object.keys(trainingData).filter(k=>(trainingData[k]||[]).length>0);
+  const labels = Object.keys(trainingData).filter(k=>(trainingData[k]||[]).some(hasVisibleHandInSample));
   if(!labels.length){
     setLog('❌ 動作データがありません。先にラベルを選択して録画してください。', 'err');
     return;
@@ -1731,7 +1824,7 @@ async function uploadData(){
     let batchCount = 0;
 
     for(const label of labels){
-      const samples = trainingData[label];
+      const samples = (trainingData[label]||[]).filter(hasVisibleHandInSample);
       setLog(`  「${label}」: ${samples.length}サンプルを送信中...`, '');
       for(let i=0;i<samples.length;i++){
         const ref = db.collection('training_data').doc();
@@ -1895,13 +1988,14 @@ async function trainFromFirebase(){
       snap.forEach(doc=>{
         const d=doc.data();
         if(Array.isArray(d.features) && d.features.length===SEQ_LEN*MOTION_FEATURE_DIM){
-          candidates.push(Float32Array.from(d.features));
+          const cloudSample=Float32Array.from(d.features);
+          if(hasVisibleHandInSample(cloudSample)) candidates.push(cloudSample);
         }
       });
       // Include samples recorded on this device. Fingerprints prevent the usual
       // duplicate when the same local samples have already been uploaded.
       for(const sample of (trainingData[label]||[])){
-        if(sample && sample.length===SEQ_LEN*MOTION_FEATURE_DIM){
+        if(hasVisibleHandInSample(sample)){
           candidates.push(ArrayBuffer.isView(sample)?sample:Float32Array.from(sample));
         }
       }
