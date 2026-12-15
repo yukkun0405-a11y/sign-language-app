@@ -25,7 +25,8 @@
   }
   *{box-sizing:border-box;margin:0;padding:0;}
   body{background:var(--bg);color:var(--text);font-family:'Noto Sans JP',-apple-system,sans-serif;
-    min-height:100vh;display:flex;flex-direction:column;align-items:center;padding:8px 0 48px;overflow-x:hidden;}
+    min-height:100vh;min-height:100svh;width:100%;display:flex;flex-direction:column;align-items:center;
+    padding:8px 0 48px;overflow-x:hidden;overflow-y:auto;-webkit-overflow-scrolling:touch;}
   body::before{content:'';position:fixed;inset:0;z-index:0;
     background-image:linear-gradient(var(--border) .5px,transparent .5px),linear-gradient(90deg,var(--border) .5px,transparent .5px);
     background-size:48px 48px;pointer-events:none;opacity:0.5;}
@@ -196,7 +197,11 @@
     max-height:120px;overflow-y:auto;line-height:1.7;}
   .train-log .ok{color:var(--teal);}
   .train-log .err{color:var(--red);}
-  .train-btns{display:flex;gap:8px;margin-top:10px;}
+  .train-btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;}
+  #panel-train{width:100%;overflow:visible;}
+  #panel-train .train-section{min-width:0;}
+  #panel-train .train-status{min-width:0;}
+  #cloudTrainingNotice{font-size:12px;line-height:1.6;margin-top:8px;padding:10px 12px;border-radius:9px;background:#eff6ff;color:#1e40af;overflow-wrap:anywhere;}
 
   /* Actions */
   .actions-row{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:24px;}
@@ -226,9 +231,9 @@
 <body>
 <div class="app">
   <header>
-    <div class="logo-badge"><span class="pulse-dot"></span> MediaPipe + TensorFlow.js · JSL</div>
-    <h1>手話翻訳 ML版</h1>
-    <div class="subtitle">Japanese Sign Language Translator</div>
+    <div class="logo-badge"><span class="pulse-dot"></span> 手話をことばに</div>
+    <h1>手話をことばに</h1>
+    <div class="subtitle">手話を文字に変換します</div>
   </header>
 
   <!-- Tabs -->
@@ -398,6 +403,7 @@
           </div>
         </div>
         <div class="label-grid" id="labelGrid"></div>
+        <div id="localDataSaveStatus" style="padding:0 16px 10px;font-size:11px;color:var(--text3);" role="status">撮影データは録画のたびにこの端末へ自動保存されます</div>
       </div>
       <div class="record-area">
         <div class="record-info" id="recordInfo">
@@ -453,6 +459,7 @@
       </div>
       <div class="train-status">
         <div class="train-log" id="trainLogCloud"><span class="ok">準備中...</span></div>
+        <div id="cloudTrainingNotice" role="status" aria-live="polite" style="display:none;">全体データを準備しています。</div>
         <div class="train-btns">
           <button class="btn blue flex1" onclick="startTraining('trainBtnCloudLocal')" id="trainBtnCloudLocal" disabled>🚀 ローカルで学習</button>
           <button class="btn amber flex1" onclick="trainFromFirebase()" id="cloudTrainBtn" disabled>🌐 全員データで学習</button>
@@ -636,6 +643,7 @@ let customModel=null, customLabels=[];
 let isRecording=false, selectedLabel=null;
 let trainingData={};
 let recordCount=0;
+let modelTrainingActive=false;
 const RECORD_TARGET=20;
 
 const video=document.getElementById('video');
@@ -658,7 +666,9 @@ async function setupAll(){
   if(tfReady) return;
   tfReady = true;
   setLog('TensorFlow.js 読み込み完了', 'ok');
+  try { await restoreTrainingData(); } catch (restoreError) { console.warn('録画データ復元:', restoreError); setLog('端末内の録画データを復元できませんでした: '+restoreError.message,'err'); }
   buildLabelGrid();
+  updateTrainBtn();
   // Restore this device's cached model first. The shared cloud model is loaded
   // afterwards and takes priority when a newer/shared model exists.
   await restoreLocalTrainedModel();
@@ -1221,6 +1231,79 @@ let userLabels = JSON.parse(localStorage.getItem('jsl-user-labels') || 'null')
 
 function saveUserLabels(){ localStorage.setItem('jsl-user-labels', JSON.stringify(userLabels)); }
 
+// Keep recorded samples in IndexedDB. They are larger than localStorage is
+// designed for, and must survive page reloads or a long cloud-training run.
+const TRAINING_DATA_DB_NAME='jsl-local-recordings-palm-frame-v3';
+const TRAINING_DATA_STORE='labels';
+let trainingDataDbPromise=null;
+let trainingDataSaveQueue=Promise.resolve();
+function openTrainingDataDB(){
+  if(trainingDataDbPromise) return trainingDataDbPromise;
+  trainingDataDbPromise=new Promise((resolve,reject)=>{
+    if(!('indexedDB' in window)){ reject(new Error('このブラウザでは端末内保存が利用できません')); return; }
+    const request=indexedDB.open(TRAINING_DATA_DB_NAME,1);
+    request.onupgradeneeded=()=>{
+      const database=request.result;
+      if(!database.objectStoreNames.contains(TRAINING_DATA_STORE)) database.createObjectStore(TRAINING_DATA_STORE,{keyPath:'label'});
+    };
+    request.onsuccess=()=>resolve(request.result);
+    request.onerror=()=>reject(request.error || new Error('録画データ保存領域を開けません'));
+    request.onblocked=()=>reject(new Error('別のタブが保存領域を使用中です。ほかのタブを閉じて再読み込みしてください'));
+  }).catch(error=>{ trainingDataDbPromise=null; throw error; });
+  return trainingDataDbPromise;
+}
+function persistTrainingLabel(label){
+  if(!label) return trainingDataSaveQueue;
+  const samples=(trainingData[label]||[]).map(sample=>ArrayBuffer.isView(sample)?new Float32Array(sample):Float32Array.from(sample));
+  trainingDataSaveQueue=trainingDataSaveQueue.then(async()=>{
+    const database=await openTrainingDataDB();
+    await new Promise((resolve,reject)=>{
+      const transaction=database.transaction(TRAINING_DATA_STORE,'readwrite');
+      transaction.objectStore(TRAINING_DATA_STORE).put({label,samples});
+      transaction.oncomplete=resolve;
+      transaction.onerror=()=>reject(transaction.error || new Error('録画データの保存に失敗しました'));
+      transaction.onabort=()=>reject(transaction.error || new Error('録画データの保存が中断されました'));
+    });
+    const status=document.getElementById('localDataSaveStatus');
+    if(status) status.textContent='✓ 撮影データはこの端末に保存されています';
+  }).catch(error=>{
+    console.warn('Training sample save failed:',error);
+    const status=document.getElementById('localDataSaveStatus');
+    if(status) status.textContent='⚠ 端末内保存に失敗しました。データをアップロードしてからページを閉じてください。';
+    setLog('録画データの端末保存エラー: '+error.message,'err');
+  });
+  return trainingDataSaveQueue;
+}
+async function deletePersistedTrainingLabel(label){
+  await trainingDataSaveQueue;
+  const database=await openTrainingDataDB();
+  await new Promise((resolve,reject)=>{
+    const transaction=database.transaction(TRAINING_DATA_STORE,'readwrite');
+    transaction.objectStore(TRAINING_DATA_STORE).delete(label);
+    transaction.oncomplete=resolve;
+    transaction.onerror=()=>reject(transaction.error || new Error('保存済みラベルを削除できません'));
+  });
+}
+async function restoreTrainingData(){
+  const database=await openTrainingDataDB();
+  const rows=await new Promise((resolve,reject)=>{
+    const transaction=database.transaction(TRAINING_DATA_STORE,'readonly');
+    const request=transaction.objectStore(TRAINING_DATA_STORE).getAll();
+    request.onsuccess=()=>resolve(request.result||[]);
+    request.onerror=()=>reject(request.error || new Error('保存済み録画データを読み込めません'));
+  });
+  for(const row of rows){
+    if(!row || typeof row.label!=='string' || !Array.isArray(row.samples)) continue;
+    trainingData[row.label]=row.samples.map(sample=>ArrayBuffer.isView(sample)?new Float32Array(sample):Float32Array.from(sample||[]))
+      .filter(sample=>sample.length===SEQ_LEN*MOTION_FEATURE_DIM);
+    if(trainingData[row.label].length && !userLabels.includes(row.label)) userLabels.push(row.label);
+  }
+  saveUserLabels();
+  const status=document.getElementById('localDataSaveStatus');
+  const total=Object.values(trainingData).reduce((n,samples)=>n+samples.length,0);
+  if(status) status.textContent=total?`✓ 端末内の録画データ ${total}サンプルを復元しました`:'撮影データは録画のたびにこの端末へ自動保存されます';
+}
+
 function buildLabelGrid(){
   const grid=document.getElementById('labelGrid');
   grid.innerHTML = userLabels.map(l=>`
@@ -1291,6 +1374,7 @@ function removeLabel(l){
   if(!confirm(`「${l}」を削除しますか？録画データも消えます。`)) return;
   userLabels = userLabels.filter(x=>x!==l);
   delete trainingData[l];
+  void deletePersistedTrainingLabel(l).catch(e=>setLog('保存データ削除エラー: '+e.message,'err'));
   if(selectedLabel===l){ selectedLabel=null; document.getElementById('recordBtn').disabled=true; }
   saveUserLabels();
   buildLabelGrid();
@@ -1369,6 +1453,7 @@ function captureFrame(hands){
     for(const frame of trainSequence){ for(const v of frame) flat[k++]=v; }
     if(!trainingData[selectedLabel]) trainingData[selectedLabel]=[];
     trainingData[selectedLabel].push(flat);
+    void persistTrainingLabel(selectedLabel);
     recordCount++;
     trainSequence=[];
     prevWristForTraining={left:null,right:null};
@@ -1384,6 +1469,7 @@ function captureFrame(hands){
 function clearLabelData(){
   if(!selectedLabel)return;
   trainingData[selectedLabel]=[];
+  void persistTrainingLabel(selectedLabel);
   const enc=encodeLabel(selectedLabel);
   const lc=document.getElementById('lc_'+enc);
   const lb=document.getElementById('lb_'+enc);
@@ -1734,60 +1820,118 @@ async function renderGlobalStatsFromCache(){
   }catch(e){ console.warn('stats refresh:',e.message); }
 }
 
+function setCloudTrainingNotice(message, visible){
+  const notice=document.getElementById('cloudTrainingNotice');
+  if(!notice) return;
+  notice.textContent=message;
+  if(typeof visible==='boolean') notice.style.display=visible?'block':'none';
+}
+function updateCloudTrainingNotice(message){
+  const notice=document.getElementById('cloudTrainingNotice');
+  if(notice && notice.style.display!=='none') notice.textContent=message;
+}
+function sampleFingerprint(sample){
+  let hash=2166136261;
+  for(let i=0;i<sample.length;i++){
+    const value=Math.round(Number(sample[i])*100000);
+    hash=Math.imul(hash ^ (Number.isFinite(value)?value:0),16777619);
+  }
+  return `${sample.length}:${hash>>>0}`;
+}
+function shuffleSamples(input){
+  const copy=input.slice();
+  for(let i=copy.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[copy[i],copy[j]]=[copy[j],copy[i]];}
+  return copy;
+}
 async function trainFromFirebase(){
-  if(!db){ alert('Firebase未設定です'); return; }
+  if(modelTrainingActive) return;
+  if(!db || !currentUser){ alert('Firebaseに接続してから実行してください'); return; }
   const btn=document.getElementById('cloudTrainBtn');
-  btn.textContent='⏳ 必要なデータだけ取得中...'; btn.disabled=true;
-  // 1ラベル30件まで。全件スキャンをしないので、データが増えても読み取り数が膨らみにくい。
-  const MAX_PER_LABEL=30;
+  modelTrainingActive=true;
+  btn.disabled=true;
+  btn.textContent='⏳ データを準備中...';
+  const localBtn=document.getElementById('trainBtnCloudLocal'); if(localBtn) localBtn.disabled=true;
+  const saveBtn=document.getElementById('cloudSaveBtn'); if(saveBtn) saveBtn.disabled=true;
+  setCloudTrainingNotice('全体データを準備しています。画面を閉じず、そのままお待ちください。');
+  setTrainingProgress(0);
   try{
-    setLog('① ラベル一覧を取得中（1ドキュメント）...','');
+    // Finish any queued local IndexedDB writes before using this device's samples.
+    await trainingDataSaveQueue;
+    setLog('① 共有データのラベル一覧を確認中...','');
+    await tf.nextFrame();
     const statsSnap=await db.collection('training_stats').doc(TRAINING_STATS_DOC).get();
-    if(!statsSnap.exists){
-      setLog('データがありません。先にアップロードしてください。','err');
-      btn.textContent='🌐 全員データで学習'; btn.disabled=false; return;
-    }
-    const stats=statsSnap.data();
+    if(!statsSnap.exists) throw new Error('共有データがありません。先に「データをアップロード」を実行してください。');
+    const stats=statsSnap.data()||{};
     const allLabels=Object.entries(stats.labels||{})
-      .filter(([,count])=>count>=5).map(([label])=>label);
-    if(allLabels.length<2){
-      setLog('学習には2ラベル以上必要です','err');
-      btn.textContent='🌐 全員データで学習'; btn.disabled=false; return;
-    }
-    setLog(`② ${allLabels.length}ラベルを確認。各ラベル最大${MAX_PER_LABEL}件だけ取得します。`,'ok');
+      .filter(([,count])=>Number(count)>=5)
+      .map(([label])=>label);
+    if(allLabels.length<2) throw new Error('学習には5サンプル以上あるラベルが2種類以上必要です。');
 
-    const remoteData={}; let totalFetched=0;
+    // Bound memory on phones to roughly 240 samples, while keeping at least 5 per class.
+    const perLabelLimit=Math.max(5,Math.min(12,Math.floor(240/allLabels.length)));
+    setLog(`② ${allLabels.length}ラベルを対象にします（各ラベル最大${perLabelLimit}件）。`,'ok');
+    setCloudTrainingNotice(`共有データを取得中 0/${allLabels.length}ラベル · 各ラベル最大${perLabelLimit}件`);
+    const combinedData={};
+    let totalFetched=0;
     for(let i=0;i<allLabels.length;i++){
       const label=allLabels[i];
-      setLog(`③ 取得中 [${i+1}/${allLabels.length}] 「${label}」: 最大${MAX_PER_LABEL}件`,'');
-      setTrainingProgress(((i+1)/allLabels.length*50));
-      // doc IDの全件取得を廃止。label条件＋limitだけで直接必要数を読む。
+      setCloudTrainingNotice(`共有データを取得中 ${i+1}/${allLabels.length}ラベル · ${label}`);
+      setTrainingProgress(Math.round((i+1)/allLabels.length*30));
       const snap=await db.collection('training_data')
         .where('schemaLabel','==',`${FEATURE_SCHEMA_VERSION}__${label}`)
-        .limit(MAX_PER_LABEL)
+        .limit(perLabelLimit)
         .get();
-      remoteData[label]=[];
+      const candidates=[];
       snap.forEach(doc=>{
         const d=doc.data();
-        if(Array.isArray(d.features)) remoteData[label].push(new Float32Array(d.features));
+        if(Array.isArray(d.features) && d.features.length===SEQ_LEN*MOTION_FEATURE_DIM){
+          candidates.push(Float32Array.from(d.features));
+        }
       });
-      totalFetched+=remoteData[label].length;
+      // Include samples recorded on this device. Fingerprints prevent the usual
+      // duplicate when the same local samples have already been uploaded.
+      for(const sample of (trainingData[label]||[])){
+        if(sample && sample.length===SEQ_LEN*MOTION_FEATURE_DIM){
+          candidates.push(ArrayBuffer.isView(sample)?sample:Float32Array.from(sample));
+        }
+      }
+      const unique=[]; const seen=new Set();
+      for(const sample of candidates){
+        const key=sampleFingerprint(sample);
+        if(!seen.has(key)){seen.add(key);unique.push(sample);}
+      }
+      combinedData[label]=shuffleSamples(unique).slice(0,perLabelLimit);
+      totalFetched+=combinedData[label].length;
       await tf.nextFrame();
     }
-    setLog(`✓ 取得完了: ${totalFetched}件 / ${allLabels.length}ラベル`,'ok');
-
-    for(const label of Object.keys(trainingData)){
-      if(!remoteData[label]) remoteData[label]=[];
-      remoteData[label].push(...trainingData[label]);
+    const usableLabels=Object.keys(combinedData).filter(label=>combinedData[label].length>=5);
+    if(usableLabels.length<2){
+      throw new Error(`新形式のデータが5件以上あるラベルが2種類未満です（取得 ${totalFetched}件）。録画データをアップロードしてください。`);
     }
-    await runTraining(remoteData);
+    const trainingSet={};
+    usableLabels.forEach(label=>trainingSet[label]=combinedData[label]);
+    setLog(`③ 取得完了: ${totalFetched}サンプル / ${usableLabels.length}ラベル。学習を開始します。`,'ok');
+    setCloudTrainingNotice(`学習中です · ${usableLabels.length}ラベル / ${totalFetched}サンプル`);
+    await tf.nextFrame();
+    await runTraining(trainingSet);
     btn.textContent='✓ 学習完了';
+    setCloudTrainingNotice(`✓ 学習が完了しました。${usableLabels.length}ラベルのモデルを作成しました。「全員に共有」で保存できます。`);
   }catch(e){
-    setLog('エラー: '+e.message,'err'); console.error(e);
+    console.error('全体データ学習エラー:',e);
+    setLog('全体データ学習エラー: '+(e?.message||e),'err');
+    setCloudTrainingNotice('学習を完了できませんでした: '+(e?.message||e));
     btn.textContent='🌐 全員データで学習';
+  }finally{
+    modelTrainingActive=false;
+    btn.disabled=!(db&&currentUser);
+    const localCount=Object.keys(trainingData).filter(k=>(trainingData[k]||[]).length>=5).length;
+    if(localBtn) localBtn.disabled=localCount<2;
+    if(saveBtn) saveBtn.disabled=!customModel;
+    const cloudSave=document.getElementById('cloudSaveBtn'); if(cloudSave) cloudSave.disabled=!customModel;
+    const cmBtn=document.getElementById('cmBtn'); if(cmBtn) cmBtn.disabled=!customModel;
   }
-  btn.disabled=false;
 }
+
 function updateTrainBtn(){
   const numLabels=Object.keys(trainingData).filter(k=>(trainingData[k]||[]).length>=5).length;
   setTrainingButtonDisabled(numLabels < 2);
@@ -1828,7 +1972,7 @@ function mirrorFlatSequence(flat){
       mirrored[targetBase+72]=-flat[sourceBase+72];
     }
   }
-  return Array.from(mirrored);
+  return mirrored;
 }
 
 // Convert stored flat samples into a flat Float32Array. Passing a typed array
@@ -1842,11 +1986,11 @@ function samplesToTensorBuffer(samples, contextLabel){
   for(let sampleIndex=0;sampleIndex<samples.length;sampleIndex++){
     const sample=samples[sampleIndex];
     let flat;
-    if(ArrayBuffer.isView(sample)) flat=Array.from(sample);
+    if(ArrayBuffer.isView(sample)) flat=sample;
     else if(Array.isArray(sample)){
       // Accept both a flat vector and a 30-frame nested sequence.
       if(sample.length===SEQ_LEN && Array.isArray(sample[0])) flat=sample.flat();
-      else flat=sample.slice();
+      else flat=sample;
     }else{
       throw new Error(`${contextLabel||'データ'}の${sampleIndex+1}件目が配列ではありません。録画し直してください。`);
     }
@@ -1889,115 +2033,113 @@ function setModelSaveButtonsDisabled(disabled){
 
 // ===== TRAINING =====
 async function startTraining(buttonId='trainBtn'){
+  if(modelTrainingActive) return;
   const labels=Object.keys(trainingData).filter(k=>(trainingData[k]||[]).length>=5);
   if(labels.length<2){ alert('2種類以上のラベルが必要です'); return; }
+  modelTrainingActive=true;
   const button=document.getElementById(buttonId) || document.getElementById('trainBtn');
   if(button) button.disabled=true;
-  try{ await runTraining(trainingData); }
-  catch(e){ console.error(e); setLog('学習エラー: '+e.message,'err'); }
-  finally{ if(button) button.disabled=false; updateTrainBtn(); }
+  const cloudButton=document.getElementById('cloudTrainBtn'); if(cloudButton) cloudButton.disabled=true;
+  try{
+    await trainingDataSaveQueue;
+    await runTraining(trainingData);
+  }catch(e){ console.error(e); setLog('学習エラー: '+e.message,'err'); }
+  finally{
+    modelTrainingActive=false;
+    if(button) button.disabled=false;
+    if(cloudButton) cloudButton.disabled=!(db&&currentUser);
+    updateTrainBtn();
+  }
 }
 
 async function runTraining(data){
   setTrainingProgress(0);
   const labels=Object.keys(data).filter(k=>(data[k]||[]).length>=5);
-  if(labels.length<2){ setLog('学習には2ラベル以上が必要です（各ラベル5サンプル以上）','err'); return; }
-  customLabels=labels;
-  setTrainingProgress(0);
-  setLog('手の向きに強い特徴量を準備中...', '');
-
+  if(labels.length<2) throw new Error('学習には2ラベル以上が必要です（各ラベル5サンプル以上）。');
+  setLog('① 学習データを準備しています...','');
   const trainX=[],trainY=[],valX=[],valY=[];
   for(let li=0;li<labels.length;li++){
-    const samples=(data[labels[li]]||[]).map(seq=>Array.from(seq));
+    const samples=(data[labels[li]]||[]).map(seq=>ArrayBuffer.isView(seq)?seq:Float32Array.from(seq));
     for(const flat of samples){
-      if(flat.length!==SEQ_LEN*MOTION_FEATURE_DIM){
-        setLog(`「${labels[li]}」に旧形式のデータがあります。新しい特徴量で録画し直してください。`,'err');
-        return;
-      }
+      if(flat.length!==SEQ_LEN*MOTION_FEATURE_DIM) throw new Error(`「${labels[li]}」に旧形式のデータがあります。新しい形式で録画し直してください。`);
     }
-    // Keep validation samples unaugmented so validation does not contain a
-    // mirrored copy of a sample that is also present in the training set.
     for(let i=samples.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[samples[i],samples[j]]=[samples[j],samples[i]];}
     const valCount=Math.max(1,Math.floor(samples.length*0.2));
     const validation=samples.slice(0,valCount);
     const training=samples.slice(valCount);
-    for(const flat of validation){ valX.push(flat); valY.push(li); }
-    for(const flat of training){
-      trainX.push(flat); trainY.push(li);
-      trainX.push(mirrorFlatSequence(flat)); trainY.push(li);
-    }
+    for(const flat of validation){valX.push(flat);valY.push(li);}
+    for(const flat of training){trainX.push(flat);trainY.push(li);trainX.push(mirrorFlatSequence(flat));trainY.push(li);}
+    setTrainingProgress(Math.round((li+1)/labels.length*20));
+    if(li%2===0) await tf.nextFrame();
   }
-  // Shuffle training set while keeping labels aligned.
   for(let i=trainX.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[trainX[i],trainX[j]]=[trainX[j],trainX[i]];[trainY[i],trainY[j]]=[trainY[j],trainY[i]];}
-  if(trainX.length===0 || valX.length===0){
-    throw new Error('学習用または検証用データが空です。各ラベルを10サンプル以上録画してください。');
-  }
-  let xs=null, trainYTensor=null, ys=null, valXs=null, valYTensor=null, valYs=null;
+  if(trainX.length===0 || valX.length===0) throw new Error('学習用または検証用データが空です。各ラベルを5サンプル以上録画してください。');
+
+  setLog(`② テンソルを準備中: ${labels.length}ラベル / 学習${trainX.length}サンプル / 検証${valX.length}サンプル`,'');
+  await tf.nextFrame();
+  let xs=null,trainYTensor=null,ys=null,valXs=null,valYTensor=null,valYs=null;
   try{
     const trainBuffer=samplesToTensorBuffer(trainX,'学習データ');
     const valBuffer=samplesToTensorBuffer(valX,'検証データ');
     xs=tf.tensor3d(trainBuffer,[trainX.length,SEQ_LEN,MOTION_FEATURE_DIM],'float32');
-    trainYTensor=tf.tensor1d(trainY,'int32');
-    ys=tf.oneHot(trainYTensor,labels.length);
+    trainYTensor=tf.tensor1d(trainY,'int32'); ys=tf.oneHot(trainYTensor,labels.length);
     valXs=tf.tensor3d(valBuffer,[valX.length,SEQ_LEN,MOTION_FEATURE_DIM],'float32');
-    valYTensor=tf.tensor1d(valY,'int32');
-    valYs=tf.oneHot(valYTensor,labels.length);
-  }catch(tensorError){
-    [xs,ys,valXs,valYs].forEach(t=>{if(t)t.dispose();});
-    throw tensorError;
+    valYTensor=tf.tensor1d(valY,'int32'); valYs=tf.oneHot(valYTensor,labels.length);
+  }catch(tensorBuildError){
+    [xs,ys,valXs,valYs].forEach(t=>{if(t) t.dispose();});
+    throw tensorBuildError;
   }finally{
     if(trainYTensor) trainYTensor.dispose();
     if(valYTensor) valYTensor.dispose();
   }
-  setLog(`学習開始: ${labels.length}ラベル / 学習${trainX.length}サンプル（左右反転を含む） / 検証${valX.length}サンプル`,'ok');
-
-  const model=tf.sequential();
-  model.add(tf.layers.lstm({inputShape:[SEQ_LEN,MOTION_FEATURE_DIM],units:128,returnSequences:true}));
-  model.add(tf.layers.dropout({rate:0.25}));
-  model.add(tf.layers.lstm({units:96}));
-  model.add(tf.layers.dense({units:64,activation:'relu'}));
-  model.add(tf.layers.dropout({rate:0.2}));
-  model.add(tf.layers.dense({units:labels.length,activation:'softmax'}));
-  model.compile({optimizer:tf.train.adam(0.001),loss:'categoricalCrossentropy',metrics:['accuracy']});
-
-  const epochs=50;
+  setLog(`③ 学習開始: ${labels.length}ラベル / ${trainX.length}学習サンプル（左右反転を含む）`,'ok');
+  setTrainingProgress(20);
+  let model=null;
   try{
+    model=tf.sequential();
+    // A smaller recurrent network is substantially less demanding on mobile Safari.
+    model.add(tf.layers.lstm({inputShape:[SEQ_LEN,MOTION_FEATURE_DIM],units:64,returnSequences:true}));
+    model.add(tf.layers.dropout({rate:0.2}));
+    model.add(tf.layers.lstm({units:48}));
+    model.add(tf.layers.dense({units:32,activation:'relu'}));
+    model.add(tf.layers.dropout({rate:0.15}));
+    model.add(tf.layers.dense({units:labels.length,activation:'softmax'}));
+    model.compile({optimizer:tf.train.adam(0.001),loss:'categoricalCrossentropy',metrics:['accuracy']});
+    const epochs=20;
     await model.fit(xs,ys,{epochs,batchSize:Math.min(8,trainX.length),validationData:[valXs,valYs],shuffle:true,callbacks:{
       onEpochEnd:async(epoch,logs)=>{
-        const pct=Math.round((epoch+1)/epochs*100);
+        const pct=20+Math.round((epoch+1)/epochs*80);
         setTrainingProgress(pct);
-        if((epoch+1)%5===0){
-          const acc=logs.acc ?? logs.accuracy ?? 0;
-          const val=logs.val_acc ?? logs.val_accuracy ?? 0;
-          setLog(`学習 ${epoch+1}/${epochs} — 学習精度 ${(acc*100).toFixed(1)}% / 検証精度 ${(val*100).toFixed(1)}%`,'ok');
-        }
+        const acc=logs.acc ?? logs.accuracy ?? 0;
+        const val=logs.val_acc ?? logs.val_accuracy ?? 0;
+        updateCloudTrainingNotice(`学習中 ${epoch+1}/${epochs}回 · 精度 ${(acc*100).toFixed(1)}% · 検証 ${(val*100).toFixed(1)}%`);
+        if((epoch+1)%2===0) setLog(`学習 ${epoch+1}/${epochs} — 学習精度 ${(acc*100).toFixed(1)}% / 検証精度 ${(val*100).toFixed(1)}%`,'ok');
         await tf.nextFrame();
       }
     }});
   }catch(e){
-    model.dispose();
+    if(model) model.dispose();
     throw e;
   }finally{
-    xs.dispose(); ys.dispose(); valXs.dispose(); valYs.dispose();
+    if(xs) xs.dispose(); if(ys) ys.dispose(); if(valXs) valXs.dispose(); if(valYs) valYs.dispose();
   }
   if(customModel) customModel.dispose();
   customModel=model;
-  // Keep the just-trained model on this device as well; uploading training
-  // samples alone does not publish a recognizer model.
+  customLabels=labels;
   localStorage.setItem('jsl-motion-model-labels-palm-frame-v3',JSON.stringify(customLabels));
   try{
     await customModel.save('indexeddb://jsl-motion-palm-frame-v3');
-    setLog('学習モデルをこの端末にも保存しました。次回のページ読み込み後も利用できます。','ok');
+    setLog('学習モデルをこの端末に保存しました。次回も利用できます。','ok');
   }catch(saveErr){
     console.warn('Local model cache save failed:',saveErr);
-    setLog('学習は完了しましたが、端末への自動保存に失敗しました。手動で「保存」を押してください。','');
+    setLog('学習は完了しましたが、端末への保存に失敗しました。共有保存を実行してください。','');
   }
-  setLog('学習完了！認識タブで試してください。','ok');
+  setTrainingProgress(100);
+  setLog('学習完了！「全員に共有」でほかの端末にも公開できます。','ok');
   setModelSaveButtonsDisabled(false);
-  document.getElementById('cmBtn').disabled=false;
-  document.getElementById('cloudSaveBtn').disabled=false;
-  document.getElementById('modelBadge').className='model-badge custom';
-  document.getElementById('modelBadge').textContent='新しい学習モデル';
+  const cmBtn=document.getElementById('cmBtn'); if(cmBtn) cmBtn.disabled=false;
+  const cloudSaveBtn=document.getElementById('cloudSaveBtn'); if(cloudSaveBtn) cloudSaveBtn.disabled=false;
+  const badge=document.getElementById('modelBadge'); if(badge){badge.className='model-badge custom';badge.textContent='新しい学習モデル';}
 }
 
 // ===== CONFUSION MATRIX =====
@@ -2310,6 +2452,8 @@ function setLog(msg, cls){
     if(cls) line.className=cls;
     line.textContent=msg;
     log.appendChild(line);
+    // Prevent the log itself from growing without bound on long training sessions.
+    while(log.children.length>40) log.removeChild(log.firstChild);
     log.scrollTop=log.scrollHeight;
   }
 }
