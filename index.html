@@ -91,12 +91,18 @@
     max-width:none !important; max-height:none !important;
     display:none; z-index:1;
   }
+  .viewport > #recognitionPreviewCanvas{
+    position:absolute !important; inset:0 !important;
+    width:100% !important; height:100% !important;
+    max-width:none !important; max-height:none !important;
+    display:none; pointer-events:none; z-index:1;
+  }
   #trainViewport > #trainCanvas{z-index:2;}
   #trainViewport > #trainOverlay{z-index:4;}
   #trainViewport > #trainLiveBadge,
   #trainViewport > #recIndicator,
   #trainViewport > #sampleCounter{z-index:5;}
-  canvas#handCanvas{position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none;display:none;}
+  canvas#handCanvas{position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none;display:none;z-index:2;}
   canvas#handCanvas.active{display:block;}
   #trainViewport{position:relative !important;display:block;width:100%;overflow:hidden;}
   #trainViewport > #trainCanvas{
@@ -108,7 +114,7 @@
   }
   /* Front camera is shown like a normal selfie preview. Mirror only the
      preview/landmark overlay; MediaPipe still receives the original frame. */
-  #video.front-mirror, #handCanvas.front-mirror,
+  #video.front-mirror, #recognitionPreviewCanvas.front-mirror, #handCanvas.front-mirror,
   #trainVideo.front-mirror, #trainPreviewCanvas.front-mirror, #trainCanvas.front-mirror{
     transform:scaleX(-1);
   }
@@ -272,7 +278,7 @@
     <div class="logo-badge"><span class="pulse-dot"></span> 手話をことばに</div>
     <h1>手話をことばに</h1>
     <div class="subtitle">手話を文字に変換します</div>
-    <div class="app-version" id="appVersion">Ver. 1.0.6</div>
+    <div class="app-version" id="appVersion">Ver. 1.0.7</div>
   </header>
 
   <!-- Tabs -->
@@ -299,6 +305,7 @@
         <div class="corner tl"></div><div class="corner tr"></div>
         <div class="corner bl"></div><div class="corner br"></div>
         <video id="video" playsinline muted></video>
+        <canvas id="recognitionPreviewCanvas" aria-hidden="true"></canvas>
         <canvas id="handCanvas"></canvas>
         <div class="cam-overlay" id="camOverlay" onclick="startCamera()">
           <div class="hand-ring">
@@ -739,6 +746,53 @@ function stopTrainPreviewLoop(){
   if(trainPreviewRafId){cancelAnimationFrame(trainPreviewRafId);trainPreviewRafId=null;}
   if(trainPreviewCtx && trainPreviewCanvas){
     trainPreviewCtx.clearRect(0,0,trainPreviewCanvas.width,trainPreviewCanvas.height);
+  }
+}
+
+// Recognition preview uses the same canvas-based rendering as the training tab.
+// The source <video> stays hidden for MediaPipe input, while this canvas remains
+// the visible camera image so iOS Safari cannot collapse its native video box.
+const recognitionPreviewCanvas=document.getElementById('recognitionPreviewCanvas');
+const recognitionPreviewCtx=recognitionPreviewCanvas.getContext('2d',{alpha:false});
+let recognitionPreviewRafId=null;
+function fitRecognitionPreviewCanvas(){
+  const viewport=video.closest('.viewport');
+  if(!viewport || !recognitionPreviewCanvas) return false;
+  const rect=viewport.getBoundingClientRect();
+  if(rect.width<2 || rect.height<2) return false;
+  const dpr=Math.min(window.devicePixelRatio||1,2);
+  const w=Math.max(2,Math.round(rect.width*dpr));
+  const h=Math.max(2,Math.round(rect.height*dpr));
+  if(recognitionPreviewCanvas.width!==w || recognitionPreviewCanvas.height!==h){
+    recognitionPreviewCanvas.width=w;
+    recognitionPreviewCanvas.height=h;
+  }
+  return true;
+}
+function drawRecognitionPreviewFrame(){
+  if(!cameraOn){ recognitionPreviewRafId=null; return; }
+  if(video && video.readyState>=2 && fitRecognitionPreviewCanvas()){
+    const sw=video.videoWidth, sh=video.videoHeight;
+    const W=recognitionPreviewCanvas.width, H=recognitionPreviewCanvas.height;
+    if(sw>0 && sh>0){
+      const scale=Math.max(W/sw,H/sh);
+      const cropW=W/scale, cropH=H/scale;
+      const sx=(sw-cropW)/2, sy=(sh-cropH)/2;
+      recognitionPreviewCtx.clearRect(0,0,W,H);
+      recognitionPreviewCtx.drawImage(video,sx,sy,cropW,cropH,0,0,W,H);
+    }
+  }
+  recognitionPreviewRafId=requestAnimationFrame(drawRecognitionPreviewFrame);
+}
+function startRecognitionPreviewLoop(){
+  if(recognitionPreviewRafId) cancelAnimationFrame(recognitionPreviewRafId);
+  fitRecognitionPreviewCanvas();
+  recognitionPreviewRafId=requestAnimationFrame(drawRecognitionPreviewFrame);
+}
+function stopRecognitionPreviewLoop(){
+  if(recognitionPreviewRafId){cancelAnimationFrame(recognitionPreviewRafId);recognitionPreviewRafId=null;}
+  if(recognitionPreviewCtx && recognitionPreviewCanvas){
+    recognitionPreviewCtx.clearRect(0,0,recognitionPreviewCanvas.width,recognitionPreviewCanvas.height);
   }
 }
 
@@ -1398,20 +1452,32 @@ async function startCamera(){
     activeStream=stream; video.srcObject=stream;
     await new Promise((res,rej)=>{ video.onloadedmetadata=()=>video.play().then(res).catch(rej); video.onerror=rej; });
     video.classList.add('active'); canvas.classList.add('active');
+    recognitionPreviewCanvas.style.display='block';
     applyPreviewMirror();
-    // Force a fresh layout pass after the video becomes visible.
+    // Keep the hidden source video for MediaPipe, but show its canvas-rendered frame.
     const preview=video.closest('.viewport');
     lockCameraPreviewToViewport(video,canvas,preview);
-    requestAnimationFrame(()=>lockCameraPreviewToViewport(video,canvas,preview));
+    fitRecognitionPreviewCanvas();
+    requestAnimationFrame(()=>{ lockCameraPreviewToViewport(video,canvas,preview); fitRecognitionPreviewCanvas(); });
     document.getElementById('camOverlay').classList.add('hidden');
     document.getElementById('liveBadge').classList.add('visible');
-    cameraOn=true; lastRecogMs=Date.now()+1000;
+    cameraOn=true;
+    startRecognitionPreviewLoop();
+    lastRecogMs=Date.now()+1000;
     recognitionRunId++; recogSequence=[]; fingerSequence=[]; recogFrameCounter=0; resetHandSlotTracker('recognition'); lastAcceptedLabel=null; lastFingerLabel=null; fingerStableCount=0; acceptedAt=0; fingerAcceptedAt=0; prevWristForRecognition={left:null,right:null}; noHandFrames=0;
     document.getElementById('mainBtn').textContent='■ カメラ停止';
     document.getElementById('mainBtn').classList.add('stop');
     setResultEmpty('手を映してください');
     startLoop();
-  }catch(e){ alert('カメラを起動できませんでした:\n'+e.message); }
+  }catch(e){
+    cameraOn=false;
+    stopRecognitionPreviewLoop();
+    recognitionPreviewCanvas.style.display='none';
+    if(activeStream){activeStream.getTracks().forEach(t=>t.stop());activeStream=null;}
+    video.pause(); video.srcObject=null;
+    video.classList.remove('active'); canvas.classList.remove('active');
+    alert('カメラを起動できませんでした:\n'+e.message);
+  }
 }
 
 function stopCamera(){
@@ -1421,6 +1487,8 @@ function stopCamera(){
   const mp=document.getElementById('motionProgress'); if(mp) mp.style.width='0%';
   const ms=document.getElementById('motionStatus'); if(ms) ms.textContent='カメラを起動すると動きを読み取ります';
   if(rafId){cancelAnimationFrame(rafId);rafId=null;}
+  stopRecognitionPreviewLoop();
+  recognitionPreviewCanvas.style.display='none';
   video.pause();
   if(activeStream){activeStream.getTracks().forEach(t=>t.stop());activeStream=null;}
   video.srcObject=null; video.classList.remove('active'); canvas.classList.remove('active');
@@ -1439,6 +1507,7 @@ function toggleCamera(){ cameraOn ? stopCamera() : startCamera(); }
 function applyPreviewMirror(){
   const mirror = facing === 'user';
   video.classList.toggle('front-mirror', mirror);
+  recognitionPreviewCanvas.classList.toggle('front-mirror', mirror);
   canvas.classList.toggle('front-mirror', mirror);
   const viewport=video.closest('.viewport');
   if(viewport){
