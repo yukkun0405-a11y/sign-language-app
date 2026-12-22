@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>手話をことばに</title>
-<meta name="app-version" content="1.0.4">
+<meta name="app-version" content="1.0.5">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -259,7 +259,7 @@
     <div class="logo-badge"><span class="pulse-dot"></span> 手話をことばに</div>
     <h1>手話をことばに</h1>
     <div class="subtitle">手話を文字に変換します</div>
-    <div class="app-version" id="appVersion">Ver. 1.0.4</div>
+    <div class="app-version" id="appVersion">Ver. 1.0.5</div>
   </header>
 
   <!-- Tabs -->
@@ -1121,24 +1121,54 @@ function showTopPreds(top3){
 
 // iOS Safari can keep a previous video element's intrinsic dimensions after
 // its MediaStream is stopped. Anchor the preview and overlay to the fixed box.
+const cameraPreviewObservers = new WeakMap();
 function lockCameraPreviewToViewport(videoEl, canvasEl, viewport){
   if(!videoEl || !canvasEl || !viewport) return;
   viewport.style.position='relative';
   viewport.style.display='block';
   viewport.style.overflow='hidden';
-  for(const el of [videoEl,canvasEl]){
-    el.style.position='absolute';
-    el.style.top='0'; el.style.right='0'; el.style.bottom='0'; el.style.left='0';
-    el.style.width='100%'; el.style.height='100%';
-    el.style.minWidth='0'; el.style.minHeight='0';
-    el.style.maxWidth='none'; el.style.maxHeight='none';
+
+  // iOS Safari can restore a video element's intrinsic portrait width after
+  // a stream is stopped and reopened. Give both layers explicit pixel bounds
+  // from the live parent box instead of relying on percentage sizing.
+  const fitNow=()=>{
+    const rect=viewport.getBoundingClientRect();
+    const width=Math.round(rect.width);
+    const height=Math.round(rect.height);
+    if(width<2 || height<2) return false;
+    for(const el of [videoEl,canvasEl]){
+      el.style.setProperty('position','absolute','important');
+      el.style.setProperty('left','0px','important');
+      el.style.setProperty('top','0px','important');
+      el.style.setProperty('right','auto','important');
+      el.style.setProperty('bottom','auto','important');
+      el.style.setProperty('width',`${width}px`,'important');
+      el.style.setProperty('height',`${height}px`,'important');
+      el.style.setProperty('min-width',`${width}px`,'important');
+      el.style.setProperty('min-height',`${height}px`,'important');
+      el.style.setProperty('max-width','none','important');
+      el.style.setProperty('max-height','none','important');
+      el.style.setProperty('margin','0','important');
+    }
+    videoEl.style.setProperty('object-fit','cover','important');
+    videoEl.style.setProperty('object-position','center center','important');
+    // Flush layout after changing dimensions; this is important on iPhone Safari.
+    void videoEl.offsetWidth;
+    return true;
+  };
+
+  fitNow();
+  // Repeat after Safari has completed the first decoded frame and layout pass.
+  requestAnimationFrame(()=>{
+    fitNow();
+    requestAnimationFrame(fitNow);
+  });
+  // Keep dimensions correct if the panel becomes visible or the device rotates.
+  if(typeof ResizeObserver!=='undefined' && !cameraPreviewObservers.has(viewport)){
+    const observer=new ResizeObserver(()=>fitNow());
+    observer.observe(viewport);
+    cameraPreviewObservers.set(viewport,observer);
   }
-  videoEl.style.objectFit='cover';
-  videoEl.style.objectPosition='center center';
-  // Force Safari to calculate the containing box before painting the video.
-  void viewport.offsetWidth;
-  void viewport.offsetHeight;
-  void videoEl.offsetWidth;
 }
 
 // Request the selected physical camera explicitly. `ideal` alone may be
