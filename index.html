@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>手話をことばに</title>
-<meta name="app-version" content="1.0.2">
+<meta name="app-version" content="1.0.4">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -259,7 +259,7 @@
     <div class="logo-badge"><span class="pulse-dot"></span> 手話をことばに</div>
     <h1>手話をことばに</h1>
     <div class="subtitle">手話を文字に変換します</div>
-    <div class="app-version" id="appVersion">Ver. 1.0.3</div>
+    <div class="app-version" id="appVersion">Ver. 1.0.4</div>
   </header>
 
   <!-- Tabs -->
@@ -1141,20 +1141,55 @@ function lockCameraPreviewToViewport(videoEl, canvasEl, viewport){
   void videoEl.offsetWidth;
 }
 
+// Request the selected physical camera explicitly. `ideal` alone may be
+// ignored by iOS Safari, which can silently reopen the front camera.
+async function getPreferredCameraStream(facingMode){
+  const base={audio:false,video:{width:{ideal:1280},height:{ideal:720}}};
+  let stream=null;
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({
+      audio:false,
+      video:{...base.video,facingMode:{exact:facingMode}}
+    });
+  }catch(exactError){
+    // Safari versions that do not support exact facingMode: select a camera
+    // from the enumerated devices after permission has been granted.
+    try{
+      const devices=await navigator.mediaDevices.enumerateDevices();
+      const cams=devices.filter(d=>d.kind==='videoinput');
+      const back=cams.find(d=>/back|rear|environment|背面/i.test(d.label));
+      const front=cams.find(d=>/front|user|前面|内側/i.test(d.label));
+      const preferred=facingMode==='environment'?back:front;
+      if(preferred?.deviceId){
+        stream=await navigator.mediaDevices.getUserMedia({
+          audio:false,video:{...base.video,deviceId:{exact:preferred.deviceId}}
+        });
+      }
+    }catch(deviceError){ console.warn('Camera device selection fallback:',deviceError); }
+    if(!stream){
+      stream=await navigator.mediaDevices.getUserMedia({
+        audio:false,video:{...base.video,facingMode:{ideal:facingMode}}
+      });
+    }
+  }
+  // Do not apply a CSS tint. If the browser exposes continuous white balance,
+  // request it; unsupported iOS camera controls are simply left untouched.
+  try{
+    const track=stream.getVideoTracks()[0];
+    const caps=track?.getCapabilities?.();
+    if(caps?.whiteBalanceMode?.includes('continuous')){
+      await track.applyConstraints({advanced:[{whiteBalanceMode:'continuous'}]});
+    }
+  }catch(e){ console.debug('Continuous white balance is not available:',e); }
+  return stream;
+}
+
 // ===== TRAIN CAMERA =====
 async function startTrainCamera(){
   if(cameraOn) stopCamera();
   if(trainStream){ trainStream.getTracks().forEach(t=>t.stop()); trainStream=null; }
   try{
-    const constraints2 = {
-      video: {
-        facingMode: { ideal: trainFacing },
-        width: { ideal: 1280 },
-        height: { ideal: 720 }
-      },
-      audio: false
-    };
-    const stream = await navigator.mediaDevices.getUserMedia(constraints2);
+    const stream = await getPreferredCameraStream(trainFacing);
     trainStream=stream; trainVideo.srcObject=stream;
     await new Promise((res,rej)=>{ trainVideo.onloadedmetadata=()=>trainVideo.play().then(res).catch(rej); trainVideo.onerror=rej; });
     trainVideo.style.display='block';
@@ -1173,7 +1208,11 @@ async function startTrainCamera(){
     // Enable record button if label already selected
     document.getElementById('recordBtn').disabled=!selectedLabel;
     startTrainLoop();
-  }catch(e){ alert('カメラを起動できませんでした:\n'+e.message); }
+  }catch(e){
+    if(trainStream){trainStream.getTracks().forEach(t=>t.stop());trainStream=null;}
+    trainVideo.pause(); trainVideo.srcObject=null; trainVideo.style.display='none'; trainCanvas.style.display='none';
+    alert('カメラを起動できませんでした:\n'+e.message);
+  }
 }
 
 function stopTrainCamera(){
@@ -1258,10 +1297,7 @@ async function startCamera(){
   }
   try{
     // iOS Safari PWA needs explicit constraints object
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } },
-      audio: false
-    });
+    const stream = await getPreferredCameraStream(facing);
     activeStream=stream; video.srcObject=stream;
     await new Promise((res,rej)=>{ video.onloadedmetadata=()=>video.play().then(res).catch(rej); video.onerror=rej; });
     video.classList.add('active'); canvas.classList.add('active');
