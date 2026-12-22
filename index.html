@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>手話をことばに</title>
-<meta name="app-version" content="1.0.8">
+<meta name="app-version" content="1.0.9">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -278,7 +278,7 @@
     <div class="logo-badge"><span class="pulse-dot"></span> 手話をことばに</div>
     <h1>手話をことばに</h1>
     <div class="subtitle">手話を文字に変換します</div>
-    <div class="app-version" id="appVersion">Ver. 1.0.8</div>
+    <div class="app-version" id="appVersion">Ver. 1.0.9</div>
   </header>
 
   <!-- Tabs -->
@@ -1127,10 +1127,22 @@ function updatePrevWrists(hands){
 
 function addRecognitionFrame(hands){
   if(!recognitionEnabled || recognitionSessionAccepted) return;
+  // Validate landmarks here as well as during recording. The previous build
+  // referenced hasLeft/hasRight without declaring them in this function,
+  // causing a ReferenceError as soon as recognition started.
+  const hasLeft=isValidHandLandmarks(hands?.left);
+  const hasRight=isValidHandLandmarks(hands?.right);
+  const validHands={
+    left:hasLeft ? hands.left : null,
+    right:hasRight ? hands.right : null
+  };
   const handCount=(hasLeft?1:0)+(hasRight?1:0);
-  if(handCount===0) return;
-  const feat=extractTwoHandFeatures(hands,prevWristForRecognition);
-  prevWristForRecognition=updatePrevWrists(hands);
+  if(handCount===0){
+    prevWristForRecognition={left:null,right:null};
+    return;
+  }
+  const feat=extractTwoHandFeatures(validHands,prevWristForRecognition);
+  prevWristForRecognition=updatePrevWrists(validHands);
   recogSequence.push(Array.from(feat));
   if(recogSequence.length>SEQ_LEN) recogSequence.shift();
   recogFrameCounter++;
