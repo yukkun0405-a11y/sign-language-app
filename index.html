@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>手話をことばに</title>
-<meta name="app-version" content="1.0.5">
+<meta name="app-version" content="1.0.6">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -82,7 +82,20 @@
     min-width:0 !important; min-height:0 !important;
     max-width:none !important; max-height:none !important;
     object-fit:cover !important; object-position:center center !important;
+    /* The source video is decoded for MediaPipe but not used as the visible preview. */
+    opacity:0 !important; pointer-events:none !important; z-index:0 !important;
   }
+  #trainViewport > #trainPreviewCanvas{
+    position:absolute !important; inset:0 !important;
+    width:100% !important; height:100% !important;
+    max-width:none !important; max-height:none !important;
+    display:none; z-index:1;
+  }
+  #trainViewport > #trainCanvas{z-index:2;}
+  #trainViewport > #trainOverlay{z-index:4;}
+  #trainViewport > #trainLiveBadge,
+  #trainViewport > #recIndicator,
+  #trainViewport > #sampleCounter{z-index:5;}
   canvas#handCanvas{position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none;display:none;}
   canvas#handCanvas.active{display:block;}
   #trainViewport{position:relative !important;display:block;width:100%;overflow:hidden;}
@@ -96,7 +109,7 @@
   /* Front camera is shown like a normal selfie preview. Mirror only the
      preview/landmark overlay; MediaPipe still receives the original frame. */
   #video.front-mirror, #handCanvas.front-mirror,
-  #trainVideo.front-mirror, #trainCanvas.front-mirror{
+  #trainVideo.front-mirror, #trainPreviewCanvas.front-mirror, #trainCanvas.front-mirror{
     transform:scaleX(-1);
   }
   .cam-overlay{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;
@@ -259,7 +272,7 @@
     <div class="logo-badge"><span class="pulse-dot"></span> 手話をことばに</div>
     <h1>手話をことばに</h1>
     <div class="subtitle">手話を文字に変換します</div>
-    <div class="app-version" id="appVersion">Ver. 1.0.5</div>
+    <div class="app-version" id="appVersion">Ver. 1.0.6</div>
   </header>
 
   <!-- Tabs -->
@@ -389,6 +402,7 @@
         <div class="section-label" style="margin-bottom:8px">カメラ</div>
         <div style="position:relative;aspect-ratio:3/4;background:#1e293b;border-radius:12px;overflow:hidden;cursor:pointer;" id="trainViewport" onclick="handleTrainViewportTap()">
           <video id="trainVideo" playsinline muted style="width:100%;height:100%;object-fit:cover;display:none;"></video>
+          <canvas id="trainPreviewCanvas" aria-hidden="true" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;display:none;"></canvas>
           <canvas id="trainCanvas" style="position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none;display:none;"></canvas>
           <div id="trainOverlay" style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;background:rgba(204,229,255,.85);">
             <svg width="32" height="32" viewBox="0 0 24 24" fill="var(--teal)"><path d="M21 7c0-1.1-.9-2-2-2h-4.18C14.6 3.84 13.4 3 12 3c-1.4 0-2.6.84-2.82 2H5C3.9 5 3 5.9 3 7v12c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V7z"/></svg>
@@ -677,8 +691,56 @@ const canvas=document.getElementById('handCanvas');
 const ctx=canvas.getContext('2d');
 
 const trainVideo=document.getElementById('trainVideo');
+const trainPreviewCanvas=document.getElementById('trainPreviewCanvas');
+const trainPreviewCtx=trainPreviewCanvas.getContext('2d',{alpha:false});
 const trainCanvas=document.getElementById('trainCanvas');
 const trainCtx=trainCanvas.getContext('2d');
+let trainPreviewRafId=null;
+function fitTrainPreviewCanvas(){
+  const viewport=document.getElementById('trainViewport');
+  if(!viewport || !trainPreviewCanvas) return false;
+  const rect=viewport.getBoundingClientRect();
+  if(rect.width<2 || rect.height<2) return false;
+  const dpr=Math.min(window.devicePixelRatio||1,2);
+  const w=Math.max(2,Math.round(rect.width*dpr));
+  const h=Math.max(2,Math.round(rect.height*dpr));
+  if(trainPreviewCanvas.width!==w || trainPreviewCanvas.height!==h){
+    trainPreviewCanvas.width=w;
+    trainPreviewCanvas.height=h;
+  }
+  return true;
+}
+function drawTrainPreviewFrame(){
+  if(!trainCameraOn || !trainVideo || trainVideo.readyState<2){
+    trainPreviewRafId=requestAnimationFrame(drawTrainPreviewFrame);
+    return;
+  }
+  if(fitTrainPreviewCanvas()){
+    const sw=trainVideo.videoWidth, sh=trainVideo.videoHeight;
+    const W=trainPreviewCanvas.width, H=trainPreviewCanvas.height;
+    if(sw>0 && sh>0){
+      // Draw a cover-cropped frame into the exact visible viewport dimensions.
+      // This avoids iOS Safari's inconsistent native <video> sizing on re-open.
+      const scale=Math.max(W/sw,H/sh);
+      const cropW=W/scale, cropH=H/scale;
+      const sx=(sw-cropW)/2, sy=(sh-cropH)/2;
+      trainPreviewCtx.clearRect(0,0,W,H);
+      trainPreviewCtx.drawImage(trainVideo,sx,sy,cropW,cropH,0,0,W,H);
+    }
+  }
+  trainPreviewRafId=requestAnimationFrame(drawTrainPreviewFrame);
+}
+function startTrainPreviewLoop(){
+  if(trainPreviewRafId) cancelAnimationFrame(trainPreviewRafId);
+  fitTrainPreviewCanvas();
+  trainPreviewRafId=requestAnimationFrame(drawTrainPreviewFrame);
+}
+function stopTrainPreviewLoop(){
+  if(trainPreviewRafId){cancelAnimationFrame(trainPreviewRafId);trainPreviewRafId=null;}
+  if(trainPreviewCtx && trainPreviewCanvas){
+    trainPreviewCtx.clearRect(0,0,trainPreviewCanvas.width,trainPreviewCanvas.height);
+  }
+}
 
 // ===== LIBRARY INIT =====
 function waitLibs(){
@@ -1223,6 +1285,7 @@ async function startTrainCamera(){
     trainStream=stream; trainVideo.srcObject=stream;
     await new Promise((res,rej)=>{ trainVideo.onloadedmetadata=()=>trainVideo.play().then(res).catch(rej); trainVideo.onerror=rej; });
     trainVideo.style.display='block';
+    trainPreviewCanvas.style.display='block';
     trainCanvas.style.display='block';
     applyTrainPreviewMirror();
     const trainPreview=document.getElementById('trainViewport');
@@ -1232,6 +1295,7 @@ async function startTrainCamera(){
     document.getElementById('trainOverlay').style.display='none';
     document.getElementById('trainLiveBadge').style.display='block';
     trainCameraOn=true;
+    startTrainPreviewLoop();
     resetHandSlotTracker('training');
     document.getElementById('trainCamBtn').textContent='■ カメラ停止';
     document.getElementById('trainCamBtn').classList.add('stop');
@@ -1239,8 +1303,9 @@ async function startTrainCamera(){
     document.getElementById('recordBtn').disabled=!selectedLabel;
     startTrainLoop();
   }catch(e){
+    stopTrainPreviewLoop();
     if(trainStream){trainStream.getTracks().forEach(t=>t.stop());trainStream=null;}
-    trainVideo.pause(); trainVideo.srcObject=null; trainVideo.style.display='none'; trainCanvas.style.display='none';
+    trainVideo.pause(); trainVideo.srcObject=null; trainVideo.style.display='none'; trainPreviewCanvas.style.display='none'; trainCanvas.style.display='none';
     alert('カメラを起動できませんでした:\n'+e.message);
   }
 }
@@ -1249,9 +1314,11 @@ function stopTrainCamera(){
   trainCameraOn=false;
   if(isRecording) stopRecording();
   if(trainRafId){cancelAnimationFrame(trainRafId);trainRafId=null;}
+  stopTrainPreviewLoop();
   trainVideo.pause();
   if(trainStream){trainStream.getTracks().forEach(t=>t.stop());trainStream=null;}
   trainVideo.srcObject=null; trainVideo.style.display='none';
+  trainPreviewCanvas.style.display='none';
   trainCanvas.style.display='none';
   trainCtx.clearRect(0,0,trainCanvas.width,trainCanvas.height);
   document.getElementById('trainOverlay').style.display='flex';
@@ -1386,6 +1453,7 @@ function applyPreviewMirror(){
 function applyTrainPreviewMirror(){
   const mirror = trainFacing === 'user';
   trainVideo.classList.toggle('front-mirror', mirror);
+  trainPreviewCanvas.classList.toggle('front-mirror', mirror);
   trainCanvas.classList.toggle('front-mirror', mirror);
   const viewport=document.getElementById('trainViewport');
   if(viewport){
@@ -1394,6 +1462,7 @@ function applyTrainPreviewMirror(){
     viewport.style.minHeight=mirror ? 'min(60svh, 600px)' : '';
   }
   lockCameraPreviewToViewport(trainVideo,trainCanvas,viewport);
+  fitTrainPreviewCanvas();
 }
 
 let recognitionCameraSwitching=false;
