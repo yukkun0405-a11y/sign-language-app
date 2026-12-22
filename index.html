@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>手話をことばに</title>
-<meta name="app-version" content="1.0.6">
+<meta name="app-version" content="1.0.8">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -278,7 +278,7 @@
     <div class="logo-badge"><span class="pulse-dot"></span> 手話をことばに</div>
     <h1>手話をことばに</h1>
     <div class="subtitle">手話を文字に変換します</div>
-    <div class="app-version" id="appVersion">Ver. 1.0.7</div>
+    <div class="app-version" id="appVersion">Ver. 1.0.8</div>
   </header>
 
   <!-- Tabs -->
@@ -806,8 +806,21 @@ function waitLibs(){
 
 async function setupAll(){
   if(tfReady) return;
+  // iOS Safari can fail while compiling TensorFlow.js WebGL shaders during
+  // LSTM training. The model is small enough to use the stable CPU backend;
+  // MediaPipe camera detection continues independently of this backend.
+  try{
+    const backendChanged=await tf.setBackend('cpu');
+    await tf.ready();
+    console.info('TensorFlow.js backend:',tf.getBackend(), 'setBackend:',backendChanged);
+    if(tf.getBackend()==='cpu') setLog('TensorFlow.js 準備完了（安定動作モード）','ok');
+    else setLog('TensorFlow.js の標準処理で起動しました','ok');
+  }catch(backendError){
+    console.warn('CPU backend setup failed; using current TensorFlow backend:',backendError);
+    try{ await tf.ready(); }catch(_e){}
+    setLog('TensorFlow.js の初期化に失敗しました: '+(backendError?.message||backendError),'err');
+  }
   tfReady = true;
-  setLog('TensorFlow.js 読み込み完了', 'ok');
   try { await restoreTrainingData(); } catch (restoreError) { console.warn('録画データ復元:', restoreError); setLog('端末内の録画データを復元できませんでした: '+restoreError.message,'err'); }
   buildLabelGrid();
   updateTrainBtn();
@@ -2210,15 +2223,27 @@ async function trainFromFirebase(){
     setLog('① 共有データのラベル一覧を確認中...','');
     await tf.nextFrame();
     const statsSnap=await db.collection('training_stats').doc(TRAINING_STATS_DOC).get();
-    if(!statsSnap.exists) throw new Error('共有データがありません。先に「データをアップロード」を実行してください。');
-    const stats=statsSnap.data()||{};
-    const allLabels=Object.entries(stats.labels||{})
-      .filter(([,count])=>Number(count)>=5)
+    const stats=statsSnap.exists ? (statsSnap.data()||{}) : {};
+    // The old flow checked only the Firestore counters before merging local
+    // IndexedDB recordings. That rejected valid local labels when counters
+    // were missing or stale. Build the candidate list from BOTH sources first.
+    const firestoreLabels=Object.entries(stats.labels||{})
+      .filter(([label,count])=>typeof label==='string' && label.length>0 && Number(count)>=5)
       .map(([label])=>label);
-    if(allLabels.length<2) throw new Error('学習には5サンプル以上あるラベルが2種類以上必要です。');
+    const localLabels=Object.entries(trainingData)
+      .filter(([,samples])=>(samples||[]).filter(hasVisibleHandInSample).length>=5)
+      .map(([label])=>label);
+    const allLabels=[...new Set([...firestoreLabels,...localLabels])];
+    const localSummary=localLabels.map(label=>`${label}:${(trainingData[label]||[]).filter(hasVisibleHandInSample).length}`).join(' / ');
+    if(allLabels.length<2){
+      throw new Error(`5サンプル以上あるラベルが2種類必要です。端末内で条件を満たすラベルは${localLabels.length}種類です。各ラベルの撮影データが端末に保存されているか確認してください。`);
+    }
+    if(!statsSnap.exists) setLog('共有集計はまだありません。端末内の録画データを含めて学習します。','');
+    else setLog(`共有データと端末内データを確認しました。端末内: ${localSummary||'なし'}`,'ok');
 
-    // Bound memory on phones to roughly 240 samples, while keeping at least 5 per class.
-    const perLabelLimit=Math.max(5,Math.min(12,Math.floor(240/allLabels.length)));
+    // Keep the browser workload bounded. Local and cloud recordings are
+    // merged per label, then capped before tensor creation.
+    const perLabelLimit=Math.max(5,Math.min(8,Math.floor(120/allLabels.length)));
     setLog(`② ${allLabels.length}ラベルを対象にします（各ラベル最大${perLabelLimit}件）。`,'ok');
     setCloudTrainingNotice(`共有データを取得中 0/${allLabels.length}ラベル · 各ラベル最大${perLabelLimit}件`);
     const combinedData={};
@@ -2257,7 +2282,8 @@ async function trainFromFirebase(){
     }
     const usableLabels=Object.keys(combinedData).filter(label=>combinedData[label].length>=5);
     if(usableLabels.length<2){
-      throw new Error(`新形式のデータが5件以上あるラベルが2種類未満です（取得 ${totalFetched}件）。録画データをアップロードしてください。`);
+      const found=Object.entries(combinedData).map(([label,samples])=>`${label}:${samples.length}`).join(' / ');
+      throw new Error(`新形式の録画が5件以上あるラベルが2種類未満です（合計 ${totalFetched}件）。取得内訳: ${found||'なし'}。端末内の録画が復元されているか、ラベルごとの保存件数を確認してください。`);
     }
     const trainingSet={};
     usableLabels.forEach(label=>trainingSet[label]=combinedData[label]);
@@ -2448,16 +2474,15 @@ async function runTraining(data){
   let model=null;
   try{
     model=tf.sequential();
-    // A smaller recurrent network is substantially less demanding on mobile Safari.
-    model.add(tf.layers.lstm({inputShape:[SEQ_LEN,MOTION_FEATURE_DIM],units:64,returnSequences:true}));
-    model.add(tf.layers.dropout({rate:0.2}));
-    model.add(tf.layers.lstm({units:48}));
-    model.add(tf.layers.dense({units:32,activation:'relu'}));
+    // One compact recurrent layer replaces the previous 64+48-unit stack.
+    // This keeps motion information while reducing CPU time and phone heating.
+    model.add(tf.layers.lstm({inputShape:[SEQ_LEN,MOTION_FEATURE_DIM],units:32,returnSequences:false}));
     model.add(tf.layers.dropout({rate:0.15}));
+    model.add(tf.layers.dense({units:24,activation:'relu'}));
     model.add(tf.layers.dense({units:labels.length,activation:'softmax'}));
     model.compile({optimizer:tf.train.adam(0.001),loss:'categoricalCrossentropy',metrics:['accuracy']});
-    const epochs=20;
-    await model.fit(xs,ys,{epochs,batchSize:Math.min(8,trainX.length),validationData:[valXs,valYs],shuffle:true,callbacks:{
+    const epochs=8;
+    await model.fit(xs,ys,{epochs,batchSize:Math.min(4,trainX.length),validationData:[valXs,valYs],shuffle:true,callbacks:{
       onEpochEnd:async(epoch,logs)=>{
         const pct=20+Math.round((epoch+1)/epochs*80);
         setTrainingProgress(pct);
